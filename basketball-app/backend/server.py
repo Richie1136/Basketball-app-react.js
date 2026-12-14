@@ -7,9 +7,15 @@ import unicodedata
 import os
 import json
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from pathlib import Path
+from dotenv import load_dotenv
+from vercel.blob import sync as blob
+from vercel.blob import BlobError
+
+load_dotenv(Path(__file__).with_name(".env"))
 
 app = Flask(__name__)
 CORS(app)
@@ -265,24 +271,362 @@ def get_team_roster():
     response = requests.get(team_abbr_url, timeout=10)
     return jsonify(response.json())
 
+STANDINGS_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+def load_standings_cache(season):
+    path = Path(CACHE_DIR) / f"standings_{season}.json"
+
+    if not path.exists():
+        return None
+    
+    try:
+        with path.open() as file:
+            cached = json.load(file)
+
+        # Ignore files that don't have the expected cache format.
+
+        if (
+            not isinstance(cached, dict)
+            or not isinstance(cached.get("data"), list)
+            or not isinstance(cached.get("saved_at"), (int, float))
+        ):
+            return None
+        
+        return cached
+    
+    except (OSError, ValueError):
+        return None
+    
+def save_standings_cache(season, data):
+    path = Path(CACHE_DIR) / f"standings_{season}.json"
+
+    # Store the response and when it was successfully fetched.
+
+    cached = {
+        "saved_at": time.time(),
+        "data": data
+    }
+
+    with path.open("w") as file:
+        json.dump(cached, file)
+
+
+def load_recent_results_cache(season):
+    # Read this season's saved Last 10 and streak data.
+
+    try:
+        if os.getenv("VERCEL"):
+            # Deployed requests read from persistent private Blob storage.
+            result = blob.get_blob(f"recent_results_{season}.json", access="private")
+            cached = json.loads(result.body)
+
+        else:
+           # Local development continues using the file on the mac.
+
+            path = Path(CACHE_DIR) / f"recent_results_{season}.json"
+
+            with path.open() as file:
+                cached = json.load(file)
+
+        # Validate the structure before passing it to the merge function.
+
+        if ( 
+            not isinstance(cached, dict)
+            or not isinstance(cached.get("data"), dict)
+            or not isinstance(cached.get("saved_at"), (int, float))
+        ):
+
+            
+            return None
+       
+        return cached
+
+    except BlobError:
+        # Keep basic standings available if Blob cannot be read.
+
+        app.logger.warning("Could not load recent results from Blob for %s", season)
+
+        return None 
+
+
+    
+    except (OSError, ValueError):
+        return None
+    
+
+def save_recent_results_cache(season, results_by_team):
+    path = Path(CACHE_DIR) / f"recent_results_{season}.json"
+
+    # Save results by team abbreviation along with the current timestamp.
+    cached = {
+        "saved_at": time.time(),
+        "data": results_by_team
+    }
+
+    # Write a temporary file to avoid exposing partially written JSON.
+
+    temporary_path = path.with_suffix(".tmp")
+
+    with temporary_path.open("w") as file:
+        json.dump(cached, file)
+
+    # Replace the previous cache once writing finishes.
+    temporary_path.replace(path)
+
+def fetch_reference_standings(season):
+    abbreviation_map = {
+        "BRK": "BKN",
+        "GSW": "GS",
+        "NOP": "NO",
+        "NYK": "NY",
+        "PHO": "PHO",
+        "SAS": "SA",
+        "CHO": "CHA"
+    }
+
+    # Use Basketball Reference's team abbreviations here.
+
+    division_groups = {
+        "A": ['BOS', "BRK", "NYK", "PHI", "TOR"],
+        "C": ['CHI', "CLE", "DET", "IND", "MIL"],
+        "SE": ['ATL', "CHO", "MIA", "ORL", "WAS"],
+        "NW": ['DEN', "MIN", "OKC", "POR", "UTA"],
+        "P": ['GSW', "LAC", "LAL", "PHO", "SAC"],
+        "SW": ['DAL', "HOU", "MEM", "NOP", "SAS"]
+    }
+
+    division_by_team = {
+        team: division
+        for division, teams in division_groups.items()
+        for team in teams
+    }
+
+    url = (
+        "https://www.basketball-reference.com"
+        f"/leagues/NBA_{season}_standings.html"
+    )
+
+    response = requests.get(url, timeout=10)
+    response.raise_for_status()
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    # Look for the expanded table directly or inside HTML comments.
+
+    expanded_table = soup.find("table", id="expanded_standings")
+
+    if expanded_table is None:
+        for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+            if "expanded_standings" not in comment:
+                continue
+
+            comment_soup = BeautifulSoup(str(comment), "html.parser")
+            expanded_table = comment_soup.find("table", id="expanded_standings")
+
+            if expanded_table is not None:
+                break 
+
+    if expanded_table is None:
+        raise ValueError("Missing expanded standings table")
+    
+    # Index home/road records by Basketball Reference abbreviation.
+
+    records_by_team = {}
+
+    for row in expanded_table.select("tbody tr"):
+        team_cell = row.find(attrs={"data-stat": "team_name"})
+        team_link = team_cell.find("a") if team_cell else None
+
+        if team_link is None:
+            continue
+
+        reference_key = team_link['href'].split("/")[2]
+
+        row_data = {
+            cell['data-stat']: cell.get_text(strip=True)
+            for cell in row.find_all(["th", "td"])
+            if cell.get("data-stat")
+        }
+
+        print(reference_key, row_data, flush=True)
+
+        home_wins, home_losses = map(int, row_data['Home'].split("-"))
+        away_wins, away_losses = map(int, row_data['Road'].split("-"))
+        east_wins, east_losses = map(int, row_data['E'].split("-"))
+        west_wins, west_losses = map(int, row_data['W'].split("-"))
+
+        division_code = division_by_team[reference_key]
+        division_wins, division_losses = map(int, row_data[division_code].split("-"))
+
+        records_by_team[reference_key] = {
+            "HomeWins": home_wins,
+            "HomeLosses": home_losses,
+            "AwayWins": away_wins,
+            "AwayLosses": away_losses,
+            "EastWins": east_wins,
+            "EastLosses": east_losses,
+            "WestWins": west_wins,
+            "WestLosses": west_losses,
+            "DivisionWins": division_wins,
+            "DivisionLosses": division_losses
+        }
+
+    standings = []
+
+    for table_id, conference in [
+        ("confs_standings_E", "Eastern"),
+        ("confs_standings_W", "Western")
+    ]:
+        table = soup.find("table", id=table_id)
+
+        if table is None:
+            raise ValueError(f"Missing standings table: {table_id}")
+        
+        for row in table.select("tbody tr"):
+            team_cell = row.find(attrs={"data-stat": "team_name"})
+            team_link = team_cell.find("a") if team_cell else None
+
+            # Skip rows that don't represent a team.
+
+            if team_link is None:
+                continue
+
+            fields = {
+                cell.get("data-stat"): cell.get_text(strip=True)
+                for cell in row.find_all(["th", "td"])
+                if cell.get("data-stat")
+            }
+
+            # Example: /teams/BRK/2027.html - BRK -> BKN.
+            reference_key = team_link['href'].split("/")[2]
+            team_key = abbreviation_map.get(
+                reference_key, reference_key
+            )
+
+            team_records = records_by_team[reference_key]
+            conference_prefix = "East" if conference == "Eastern" else "West"
+
+            standings.append({
+                "Key": team_key,
+                # The frontend displays City followed by Name.
+                # Store the full team name in Name.
+                "City": "",
+                "Name": team_link.get_text(strip=True),
+                "Conference": conference,
+                "Wins": int(fields['wins']),
+                "Losses": int(fields['losses']),
+                "GamesBack": (
+                    0 if fields["gb"] in ("—", "-", "")
+                    else float(fields['gb'])
+                ),
+                "PointsPerGameFor": float(fields['pts_per_g']),
+                "PointsPerGameAgainst": float(fields['opp_pts_per_g']),
+                # Merge the matching team's home and road records.
+                **team_records,
+                # Use the record against this team's own conference.
+                "ConferenceWins": team_records[f"{conference_prefix}Wins"],
+                "ConferenceLosses": team_records[f"{conference_prefix}Losses"],
+            })
+
+        # Avoid saving incomplete standings to the cache.
+
+    if len(standings) != 30:
+        raise ValueError("Expected standings for 30 teams.")
+        
+    return standings
+
+def merge_recent_results(season, standings):
+    # Read saved recent results from Blob on Vercel or local file.
+    cached = load_recent_results_cache(season)
+
+    if cached is None:
+        return standings
+    
+    # Ignore recent results that are at least 24 hours old.
+
+    if time.time() - cached['saved_at'] >= STANDINGS_CACHE_TTL_SECONDS:
+        return standings
+    
+    merged_standings = []
+
+    for team in standings:
+        # Copy the team to preserve the orginal standings data.
+        updated_team = dict(team)
+        # Find this team's saved results using its abbreviation.
+        recent = cached['data'].get(team['Key'])
+
+        if recent is not None:
+
+            games_played = int(team['Wins']) + int(team['Losses'])
+
+            # Combine results only when both sources cover the same game count.
+            if recent.get("CompletedGames") == games_played:
+                updated_team.update({
+                    "LastTenWins": recent['LastTenWins'],
+                    "LastTenLosses": recent['LastTenLosses'],
+                    "StreakDescription": recent['StreakDescription']
+                })
+        # Kepp all teams, including those without saved recent results.
+        merged_standings.append(updated_team)
+    
+    return merged_standings
+
 @app.route('/api/standings', methods=['GET'])
 def get_standings():
     season = request.args.get('season', "").strip()
     if not season:
         return jsonify({"error": "No Season Found"}), 400
-    season_url = f"https://api.sportsdata.io/v3/nba/scores/json/Standings/{season}?key={API_KEY}"
-    try:
+    
+    # Only accept a four-digit year before using it in a file path.
+    if len(season) != 4 or not season.isascii() or not season.isdigit():
+        return jsonify({"error": "Invalid season"}), 400
+    # Local development can use sample data without spending API calls.
+    use_sample_data = (
+        os.getenv("USE_SAMPLE_STANDINGS", "").lower() == "true"
+        and not os.getenv("VERCEL")
+    ) 
+    if use_sample_data:
+        sample_path = (
+             Path(__file__).parent
+            / "sample_data"
+            / f"standings_{season}.json"
+        )
+        if not sample_path.exists():
+            return jsonify({"error": "Sample standings unavailable"}), 404
+        with sample_path.open() as file:
+            return jsonify(json.load(file)), 200
+        
+    # Reuse this season's saved data while it is under 24 hours old
 
-        response = requests.get(season_url, timeout=10)
-        # Treat unsuccessful provider responses as failures.
-        response.raise_for_status()
-        data = response.json()
-        # Standings must be a list of teams.
-        if not isinstance(data, list):
-            return jsonify({"error": "Invalid standings response"}), 502
-        return jsonify(data), 200
+    cached = load_standings_cache(season)
+
+    if cached is not None:
+        cached_age = time.time() - cached['saved_at']
+
+        if cached_age < STANDINGS_CACHE_TTL_SECONDS:
+            print("STANDINGS CACHE HIT:", season, flush=True)
+            return jsonify(merge_recent_results(season, cached['data'])), 200
+    try:
+        data = fetch_reference_standings(season)
+
+        # Return fetched standings even if saving the cache fails.
+        try:
+            save_standings_cache(season, data)
+
+        except OSError:
+            app.logger.warning("Could not save standings cache for %s", season)
+        return jsonify(merge_recent_results(season, data)), 200
     except requests.exceptions.Timeout:
         return jsonify({"error": "Standings request timed out"}), 504
+    
+    except requests.exceptions.HTTPError:
+        return jsonify({"error": "The standings provider is temporarily unavailable"}), 502
+    
+    except requests.exceptions.RequestException:
+        return jsonify({"error": "Unable to connect to the standings provider."}), 502
+        
+    except (ValueError, KeyError, IndexError, TypeError):
+        return jsonify({"error": "Invalid standings response from provider."}), 502
 
 @app.route('/api/teams', methods=['GET'])
 def get_league_teams():
