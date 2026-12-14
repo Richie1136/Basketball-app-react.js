@@ -1,5 +1,6 @@
 import requests
 import time
+import sys
 
 from testFile import fetch_recent_results
 from server import save_recent_results_cache, load_recent_results_cache
@@ -55,8 +56,10 @@ if __name__ == "__main__":
         cached = load_recent_results_cache(season)
         print("TEAMS SAVED:", len(cached['data']))
 
-    except requests.exceptions.RequestException:
-        print("A schedule request failed. Previous cache was kept")
+    except requests.exceptions.RequestException as error:
+        print("A schedule request failed. Previous cache was kept:", error)
+        sys.exit(1)
 
     except (OSError, ValueError) as error:
         print("Unable to refresh recent results:", error)
+        sys.exit(1)

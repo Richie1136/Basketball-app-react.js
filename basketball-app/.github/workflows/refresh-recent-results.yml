@@ -1,0 +1,43 @@
+name: Refresh recent results
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily at 12:17 UTC: 7:17 AM EST / 8:17 AM EDT.
+    - cron: "17 12 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-recent-results
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Refresh all 30 teams
+        run: python refresh_recent_results.py
+
+      - name: Upload refreshed results
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+        run: python upload_recent_results.py
