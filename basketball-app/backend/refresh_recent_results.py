@@ -2,7 +2,7 @@ import requests
 import time
 import sys
 
-from testFile import fetch_recent_results
+from fetch_recent_results import fetch_recent_results
 from server import save_recent_results_cache, load_recent_results_cache
 
 # Basketball Reference abbreviations used in schedule URLs.
