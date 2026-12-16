@@ -3,8 +3,9 @@ name: Refresh recent results
 on:
   workflow_dispatch:
   schedule:
-    # Daily at 12:17 UTC: 7:17 AM EST / 8:17 AM EDT.
-    - cron: "17 12 * * *"
+    # Daily at 9:00 AM New York time.
+    - cron: "0 9 * * *"
+      timezone: "America/New_York"
 
 permissions:
   contents: read
