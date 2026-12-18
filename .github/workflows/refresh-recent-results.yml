@@ -36,7 +36,7 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Refresh all 30 teams
-        run: python refresh_recent_results.py
+        run: python refresh_recent_results.py --force
 
       - name: Upload refreshed results
         env:

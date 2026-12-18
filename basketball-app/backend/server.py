@@ -354,13 +354,14 @@ def load_recent_results_cache(season):
         return None
     
 
-def save_recent_results_cache(season, results_by_team):
+def save_recent_results_cache(season, results_by_team, standings):
     path = Path(CACHE_DIR) / f"recent_results_{season}.json"
 
-    # Save results by team abbreviation along with the current timestamp.
+    # Save standings and recent results from the same refresh.
     cached = {
         "saved_at": time.time(),
-        "data": results_by_team
+        "data": results_by_team,
+        "standings": standings
     }
 
     # Write a temporary file to avoid exposing partially written JSON.
@@ -535,17 +536,32 @@ def fetch_reference_standings(season):
         
     return standings
 
-def merge_recent_results(season, standings):
-    # Read saved recent results from Blob on Vercel or local file.
-    cached = load_recent_results_cache(season)
+def merge_recent_results(season, standings, cached):
 
     if cached is None:
         return standings
     
-    # Ignore recent results that are at least 24 hours old.
+    # Determine the current season using the ending year.
 
-    if time.time() - cached['saved_at'] >= STANDINGS_CACHE_TTL_SECONDS:
-        return standings
+    today = datetime.now(ZoneInfo("America/New_York"))
+    current_season = today.year + 1 if today.month >= 10 else today.year
+
+    # Allow extra time for delayed scheduled refreshes.
+    # Completed seasons do not need to expire.
+
+    if int(season) >= current_season:
+        cache_age = time.time() - cached['saved_at']
+
+        if cache_age >= 48 * 60 * 60:
+            return standings
+        
+    # Use standings saved during the same refresh as the recent results.
+    # Fall back to the original standings if synchronized data is unavilable.
+
+    cached_standings = cached.get("standings")
+
+    if isinstance(cached_standings, list) and len(cached_standings) == 30:
+        standings = cached_standings
     
     merged_standings = []
 
@@ -596,6 +612,36 @@ def get_standings():
         with sample_path.open() as file:
             return jsonify(json.load(file)), 200
         
+    # Retrieve standings and recent results from the same refresh.
+
+    recent_cache = load_recent_results_cache(season)
+
+    if recent_cache is not None:
+        cached_standings = recent_cache.get("standings")
+
+        # Determine the current season using the ending year.
+         
+        today = datetime.now(ZoneInfo("America/New_York"))
+        current_season = today.year + 1 if today.month >= 10 else today.year
+
+        cache_age = time.time() - recent_cache['saved_at']
+
+        # Historical seasons do not expire.
+        # Allow 48 hours for current season results.
+         
+        if (
+            isinstance(cached_standings, list)
+            and len(cached_standings) == 30
+            and (
+                int(season) < current_season
+                or 0 <= cache_age < 48 * 60 * 60
+            )
+        ):
+            print("SYNCHRONIZED CACHE HIT:", season, flush=True)
+            return jsonify(
+                merge_recent_results(season, cached_standings, recent_cache)
+            ), 200 
+        
     # Reuse this season's saved data while it is under 24 hours old
 
     cached = load_standings_cache(season)
@@ -605,7 +651,7 @@ def get_standings():
 
         if cached_age < STANDINGS_CACHE_TTL_SECONDS:
             print("STANDINGS CACHE HIT:", season, flush=True)
-            return jsonify(merge_recent_results(season, cached['data'])), 200
+            return jsonify(merge_recent_results(season, cached['data'], recent_cache)), 200
     try:
         data = fetch_reference_standings(season)
 
@@ -615,7 +661,7 @@ def get_standings():
 
         except OSError:
             app.logger.warning("Could not save standings cache for %s", season)
-        return jsonify(merge_recent_results(season, data)), 200
+        return jsonify(merge_recent_results(season, data, recent_cache)), 200
     except requests.exceptions.Timeout:
         return jsonify({"error": "Standings request timed out"}), 504
     
